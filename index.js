@@ -1271,6 +1271,41 @@ async function recordDriverOutcome(driverId, outcome) {
   }
 }
 
+
+/* ---------------- ENSURE THE DRIVER -> PICKUP/STORE LINE EXISTS AFTER ACCEPT ---------------- */
+// The matching step stores driverToPickupPolyline, but it can come back empty (route service hiccup).
+// Without it the client shows no line from the driver to the store. Make sure one is saved.
+async function ensurePickupPolyline(orderRef, orderData, driverId) {
+  const firstNum = (...vals) => {
+    for (const v of vals) { const n = Number(v); if (v !== null && v !== undefined && v !== "" && Number.isFinite(n)) return n; }
+    return NaN;
+  };
+  try {
+    const fresh = (await orderRef.get()).data() || {};
+    if (fresh.driverToPickupPolyline) return;
+    let lat = firstNum(orderData.pickupLat, orderData.pickupLocation && orderData.pickupLocation.latitude, orderData.pickupLocation && orderData.pickupLocation.lat);
+    let lng = firstNum(orderData.pickupLng, orderData.pickupLocation && orderData.pickupLocation.longitude, orderData.pickupLocation && orderData.pickupLocation.lng);
+    if ((!Number.isFinite(lat) || !Number.isFinite(lng)) && orderData.storeId) {
+      const st = await db.collection("stores").doc(String(orderData.storeId)).get();
+      const loc = (st.exists && st.data().location) || {};
+      lat = firstNum(loc.latitude, loc.lat);
+      lng = firstNum(loc.longitude, loc.lng);
+    }
+    const locSnap = await rtdb.ref(`driver_locations/${driverId}`).once("value");
+    const dl = locSnap.val() || {};
+    const dLat = firstNum(Array.isArray(dl.l) ? dl.l[0] : undefined, dl.lat, dl.latitude);
+    const dLng = firstNum(Array.isArray(dl.l) ? dl.l[1] : undefined, dl.lng, dl.longitude, dl.lon);
+    if (![lat, lng, dLat, dLng].every(Number.isFinite)) return;
+    const route = await getRouteDataWithFallback(dLat, dLng, lat, lng, []);
+    if (!route || !route.encodedPolyline) return;
+    await orderRef.update({
+      driverToPickupPolyline: route.encodedPolyline,
+      driverToPickupDistanceKm: route.distanceKm,
+      driverToPickupEtaMinutes: route.durationMinutes,
+    });
+  } catch (e) { console.log("ensurePickupPolyline error", e && e.message); }
+}
+
 /* ---------------- REDISPATCH HELPER ---------------- */
 async function redispatchOrder(orderId, driverId) {
   try {
@@ -3577,6 +3612,8 @@ app.post(
           });
         }
 
+        await ensurePickupPolyline(orderRef, orderData, driverId);
+
         await updateDriverRequestStatus(
 
           driverId,
@@ -5286,6 +5323,7 @@ app.post("/admin/broadcast", requireAdmin, async (req, res) => {
     res.json({ ok: true, count: n, batchId });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
+
 app.listen(
   PORT,
   () => {
