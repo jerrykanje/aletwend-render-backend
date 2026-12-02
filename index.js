@@ -5596,6 +5596,29 @@ app.post("/client/food-promo-used", async (req, res) => {
   } catch (e) { res.status(500).json({ error: "failed" }); }
 });
 
+// ===== Clean up orders a store rejected (nothing happened, so nothing is kept) =====
+// A store rejecting with "still closed" or "out of stock" leaves a useless order behind.
+// Give the client a couple of minutes to read the message, then delete it.
+const REJECT_KEEP_MS = 2 * 60 * 1000;
+async function sweepRejectedStoreOrders() {
+  try {
+    const snap = await db.collection("orders").where("status", "==", "rejected").limit(50).get();
+    const now = Date.now();
+    for (const d of snap.docs) {
+      const o = d.data() || {};
+      if (!o.storeId) continue;
+      if (!["still_closed", "out_of_stock"].includes(String(o.rejectionReason || ""))) continue;
+      const t = o.rejectedAt;
+      const ms = t && typeof t.toMillis === "function" ? t.toMillis() : Number(t) || Number(o.updatedAt) || 0;
+      if (ms && now - ms < REJECT_KEEP_MS) continue;
+      await d.ref.delete();
+    }
+  } catch (e) {
+    console.log("sweepRejectedStoreOrders error", e && e.message);
+  }
+}
+setInterval(sweepRejectedStoreOrders, 60 * 1000);
+
 app.listen(
   PORT,
   () => {
