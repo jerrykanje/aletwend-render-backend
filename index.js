@@ -3536,6 +3536,26 @@ app.post(
               plateNumber:
                 val(
                   vehicle.plateNumber
+                ),
+
+              vehicleType:
+                val(
+                  vehicle.type
+                ),
+
+              cargoType:
+                val(
+                  vehicle.cargoType
+                ),
+
+              refrigerationType:
+                val(
+                  vehicle.refrigerationType
+                ),
+
+              vehicleIcon:
+                resolveVehicleIconName(
+                  vehicle
                 )
             };
           }
@@ -5322,6 +5342,258 @@ app.post("/admin/broadcast", requireAdmin, async (req, res) => {
     }
     res.json({ ok: true, count: n, batchId });
   } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ===== Client app endpoints: cancel with reason, profile check =====
+
+// code -> label, how many "bad outcomes" it records against the driver's activity score, and platform flag level
+const CANCEL_REASONS = {
+  LONG_PICKUP:               { label: "Long pickup time",               fault: 1, flag: null },
+  CAR_NOT_MOVING:            { label: "Car not moving towards me",      fault: 1, flag: null },
+  ACCIDENTAL:                { label: "Accidental request",             fault: 0, flag: null },
+  OFF_APP_PAYMENT:           { label: "Driver asked to pay off-the-app", fault: 2, flag: "high" },
+  DRIVER_NOT_AT_PICKUP:      { label: "Driver not at pickup point",     fault: 1, flag: null },
+  DRIVER_ASKED_CANCEL:       { label: "Driver asked to cancel",         fault: 1, flag: "warn" },
+  DRIVER_ASKED_PERSONAL_INFO:{ label: "Driver asked for personal info", fault: 2, flag: "high" },
+  OTHER:                     { label: "Other",                          fault: 0, flag: null },
+};
+const CANCELLABLE_STATUSES = ["accepted", "arriving", "arrived", "started", "in_progress"];
+
+app.post("/cancelTripWithReason", async (req, res) => {
+  try {
+    const uid = await requireCallUser(req, res);
+    if (!uid) return;
+    const { orderId, reasonCode, reasonText } = req.body || {};
+    const reason = CANCEL_REASONS[String(reasonCode)];
+    if (!orderId || !reason) return res.status(400).json({ error: "orderId and a valid reasonCode are required" });
+
+    const orderRef = db.collection("orders").doc(String(orderId));
+    const snap = await orderRef.get();
+    if (!snap.exists) return res.status(404).json({ error: "Order not found" });
+    const order = snap.data();
+    if ((order.userId || order.riderId || order.customerId) !== uid) return res.status(403).json({ error: "Not your order" });
+    if (!CANCELLABLE_STATUSES.includes(order.status)) return res.status(409).json({ error: "This trip can no longer be cancelled" });
+
+    const cleanText = String(reasonText || "").trim().slice(0, 300);
+    await orderRef.update({
+      status: "cancelled",
+      cancelledBy: "client",
+      cancelReasonCode: String(reasonCode),
+      cancellationReason: reason.label + (cleanText ? `: ${cleanText}` : ""),
+      cancelledAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await db.collection("cancellations").doc(String(orderId)).set({
+      orderId: String(orderId), userId: uid, driverId: order.driverId || null,
+      statusAtCancel: order.status, reasonCode: String(reasonCode), reason: reason.label, text: cleanText,
+      driverFault: reason.fault > 0, createdAt: FieldValue.serverTimestamp(), createdAtMs: Date.now(),
+    });
+
+    const driverId = order.driverId;
+    if (driverId) {
+      try { await updateDriverRequestStatus(driverId, String(orderId), "cancelled"); } catch (e) {}
+      // a driver-related reason counts against the activity score (serious ones count twice)
+      for (let i = 0; i < reason.fault; i++) { try { await recordDriverOutcome(driverId, "cancelled_driver"); } catch (e) {} }
+      if (reason.flag) {
+        createFlag({ app: "driver", uid: driverId, kind: "client_reported_" + String(reasonCode).toLowerCase(), severity: reason.flag,
+          summary: `Client cancelled: "${reason.label}"${cleanText ? " — " + cleanText : ""}` });
+      }
+    }
+    try { await endCallsForOrder(String(orderId), order); } catch (e) {}
+
+    // many cancellations by the same client -> tell the platform
+    try {
+      const mine = await db.collection("orders").where("userId", "==", uid).where("status", "==", "cancelled").get();
+      const recent = mine.docs.filter((d) => (d.data().cancelledAt || 0) > Date.now() - 24 * 3600 * 1000).length;
+      if (recent >= 3) createFlag({ app: "client", uid, kind: "many_cancellations", severity: "warn", summary: `${recent} cancelled trips in the last 24 hours` });
+    } catch (e) {}
+
+    res.json({ ok: true });
+  } catch (e) {
+    console.log("cancelTripWithReason error", e && e.message);
+    res.status(500).json({ error: "Could not cancel" });
+  }
+});
+
+// Called by the client app after profile edits and on start-up: spots changes and gaps and tells the platform.
+app.post("/client/profile-check", async (req, res) => {
+  try {
+    const uid = await requireCallUser(req, res);
+    if (!uid) return;
+    const snap = await db.collection("users").doc(uid).get();
+    const d = snap.exists ? snap.data() : {};
+    const cur = { name: d.name || "", phone: d.phone || "", email: d.email || "", profilePicture: d.profilePicture || "" };
+    const auditRef = db.collection("profileAudit").doc(uid);
+    const prev = (await auditRef.get()).data();
+    const changed = prev ? Object.keys(cur).filter((k) => (prev[k] || "") !== cur[k]) : [];
+    if (changed.length) {
+      createFlag({ app: "client", uid, kind: "profile_updated", severity: "info", summary: `Changed: ${changed.join(", ")}` });
+    }
+    const missing = [];
+    if (!cur.name.trim()) missing.push("name");
+    if (!cur.phone.trim()) missing.push("phone");
+    if (!cur.profilePicture) missing.push("profilePicture");
+    if (!cur.email.trim()) missing.push("email");
+    if (missing.includes("name")) createFlag({ app: "client", uid, kind: "missing_name", severity: "info", summary: "Client has no name on their profile" });
+    if (missing.includes("phone")) createFlag({ app: "client", uid, kind: "missing_phone", severity: "info", summary: "Client has no phone number" });
+    if (missing.includes("profilePicture")) createFlag({ app: "client", uid, kind: "missing_profile_image", severity: "info", summary: "Client has no profile picture" });
+    await auditRef.set({ ...cur, checkedAt: Date.now() });
+    res.json({ ok: true, missing, changed });
+  } catch (e) {
+    res.status(500).json({ error: "check failed" });
+  }
+});
+
+
+// ===== Vehicle picture name (same rule as the client/driver/store apps) =====
+function resolveVehicleIconName(v, extraCats) {
+  v = v || {};
+  const lower = (x) => (Array.isArray(x) ? x : typeof x === "string" && x ? [x] : []).map((t) => String(t).toLowerCase().trim());
+  const type = String(v.type || "").toLowerCase().trim();
+  const cats = [...lower(v.pricingCategory), ...lower(v.vehicleCategory), ...lower(extraCats)];
+  const has = (t) => cats.some((c) => c.includes(t));
+  let base = "car";
+  if (type === "bicycle" || type === "cyclist" || has("bicycle")) base = "bicycle";
+  else if (type === "motorbike" || type === "motorcycle" || has("motorbike")) base = "motorbike";
+  else if (type === "minibus" || type === "bus" || has("xxl") || cats.includes("bus")) base = "bus";
+  else if (type === "truck" || has("truck")) {
+    const refrigerated = String(v.refrigerationType || "").toLowerCase() === "refrigerated" || has("refrigerated");
+    const open = String(v.cargoType || "").toLowerCase() === "open" || has("open_truck");
+    base = refrigerated ? "truck" : open ? "open" : "closed";
+  } else if (String(v.brand || "").toLowerCase() === "women") return "acarg";
+  const c = String(v.color || "").toLowerCase().trim();
+  let col = "b";
+  if (c === "bl" || c === "r" || c === "g" || c === "w" || c === "b") col = c;
+  else if (c.includes("blue") || c.includes("navy")) col = "bl";
+  else if (c.includes("red") || c.includes("burgundy")) col = "r";
+  else if (c.includes("white") || c.includes("beige")) col = "w";
+  else if (c.includes("gray") || c.includes("grey") || c.includes("silver")) col = "g";
+  const VAR = { bicycle: ["b", "bl", "r"], motorbike: ["b", "bl", "r"], bus: ["b", "bl", "g", "w"] };
+  const allowed = VAR[base] || ["b", "bl", "g", "r", "w"];
+  return "a" + base + (allowed.includes(col) ? col : "b");
+}
+
+// ===== Client offers: food promo, free 26th ride, surge/peak pricing =====
+// Tunable from Firestore doc appConfig/pricing (all optional):
+//   foodPromoPercent (30), foodPromoOrders (how many orders the promo covers; 0 = unlimited),
+//   freeRideEvery (25), freeRideValueK (15), ridePerKmK (K per km; if set, free km = floor(valueK/perKm)),
+//   freeRideMaxKm (3, used when ridePerKmK is missing),
+//   surgeActive (false), surgeMultiplier (1), surgeReason ("High demand"),
+//   peakWindows: [{ start:"06:30", end:"09:00", multiplier:1.2, label:"Morning rush" }]  (Lusaka time, UTC+2)
+async function loadPricingConfig() {
+  try { const s = await db.collection("appConfig").doc("pricing").get(); return s.exists ? s.data() : {}; } catch (e) { return {}; }
+}
+function currentSurge(cfg) {
+  const out = { active: false, multiplier: 1, reason: "" };
+  if (cfg.surgeActive && Number(cfg.surgeMultiplier) > 1) {
+    return { active: true, multiplier: Number(cfg.surgeMultiplier), reason: String(cfg.surgeReason || "High demand") };
+  }
+  const wins = Array.isArray(cfg.peakWindows) ? cfg.peakWindows : [];
+  const lusaka = new Date(Date.now() + 2 * 3600 * 1000);
+  const mins = lusaka.getUTCHours() * 60 + lusaka.getUTCMinutes();
+  const toMin = (t) => { const [h, m] = String(t || "0:0").split(":"); return Number(h) * 60 + Number(m || 0); };
+  for (const w of wins) {
+    if (mins >= toMin(w.start) && mins < toMin(w.end) && Number(w.multiplier) > 1) {
+      return { active: true, multiplier: Number(w.multiplier), reason: String(w.label || "Peak time") };
+    }
+  }
+  return out;
+}
+async function countCompletedRides(uid) {
+  const snap = await db.collection("orders").where("userId", "==", uid).where("status", "==", "completed").get();
+  let count = 0, lastFreeUsedAt = 0;
+  snap.docs.forEach((d) => {
+    const o = d.data();
+    const isRide = !o.serviceType || String(o.serviceType).toLowerCase() === "ride";
+    if (!isRide) return;
+    count++;
+    if (o.isFreeRide) lastFreeUsedAt = Math.max(lastFreeUsedAt, Number(o.completedAt) || Number(o.updatedAt) || 0);
+  });
+  return { count, lastFreeUsedAt };
+}
+
+app.post("/client/offers", async (req, res) => {
+  try {
+    const uid = await requireCallUser(req, res);
+    if (!uid) return;
+    const cfg = await loadPricingConfig();
+    const userRef = db.collection("users").doc(uid);
+    const u = (await userRef.get()).data() || {};
+    const offers = u.offers || {};
+    const patch = {};
+
+    // ---- food promo (per person, must be activated) ----
+    const percent = Number(cfg.foodPromoPercent) > 0 ? Number(cfg.foodPromoPercent) : 30;
+    const maxOrders = Number.isFinite(Number(cfg.foodPromoOrders)) ? Number(cfg.foodPromoOrders) : 0;
+    const used = Number(offers.foodPromoUsed) || 0;
+    const foodPromo = {
+      percent,
+      activated: !!offers.foodPromoActivated,
+      exhausted: maxOrders > 0 && used >= maxOrders,
+      ordersLeft: maxOrders > 0 ? Math.max(0, maxOrders - used) : null,
+    };
+
+    // ---- free ride after N completed rides ----
+    const every = Number(cfg.freeRideEvery) > 0 ? Number(cfg.freeRideEvery) : 25;
+    const valueK = Number(cfg.freeRideValueK) > 0 ? Number(cfg.freeRideValueK) : 15;
+    const maxKm = Number(cfg.ridePerKmK) > 0 ? Math.max(1, Math.floor(valueK / Number(cfg.ridePerKmK))) : (Number(cfg.freeRideMaxKm) || 3);
+    const { count, lastFreeUsedAt } = await countCompletedRides(uid);
+    let baseline = Number(offers.freeRideBaseline) || 0;
+    // a free ride was completed since we last looked -> restart the count from now
+    if (lastFreeUsedAt > (Number(offers.freeRideUsedAt) || 0)) {
+      baseline = count;
+      patch["offers.freeRideBaseline"] = count;
+      patch["offers.freeRideUsedAt"] = lastFreeUsedAt;
+      patch["offers.freeRideNotified"] = false;
+    }
+    const progress = Math.max(0, count - baseline);
+    const freeActive = progress >= every;
+    if (freeActive && !offers.freeRideNotified) {
+      patch["offers.freeRideNotified"] = true;
+      try {
+        await createNotification({ app: "client", uid, kind: "system", title: "Your free trip is ready 🎉",
+          body: `You've completed ${every} rides. Your next trip is free, for an address up to ${maxKm} km away.` });
+      } catch (e) {}
+    }
+    if (Object.keys(patch).length) { await userRef.set({ offers: {} }, { merge: true }); await userRef.update(patch); }
+
+    res.json({
+      ok: true,
+      foodPromo,
+      freeRide: { active: freeActive, progress: Math.min(progress, every), needed: every, maxKm, valueK },
+      surge: currentSurge(cfg),
+    });
+  } catch (e) {
+    console.log("client/offers error", e && e.message);
+    res.status(500).json({ error: "offers failed" });
+  }
+});
+
+app.post("/client/activate-food-promo", async (req, res) => {
+  try {
+    const uid = await requireCallUser(req, res);
+    if (!uid) return;
+    const cfg = await loadPricingConfig();
+    const percent = Number(cfg.foodPromoPercent) > 0 ? Number(cfg.foodPromoPercent) : 30;
+    await db.collection("users").doc(uid).set({ offers: { foodPromoActivated: true, foodPromoActivatedAt: Date.now() } }, { merge: true });
+    try {
+      await createNotification({ app: "client", uid, kind: "system", title: `${percent}% off food delivery is on`,
+        body: `Your ${percent}% food delivery promo is active. It applies to your delivery fee at checkout.` });
+    } catch (e) {}
+    res.json({ ok: true, percent });
+  } catch (e) {
+    res.status(500).json({ error: "activation failed" });
+  }
+});
+
+// Called by the client when an order that used the food promo is placed.
+app.post("/client/food-promo-used", async (req, res) => {
+  try {
+    const uid = await requireCallUser(req, res);
+    if (!uid) return;
+    await db.collection("users").doc(uid).set({ offers: { foodPromoUsed: FieldValue.increment(1) } }, { merge: true });
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: "failed" }); }
 });
 
 app.listen(
