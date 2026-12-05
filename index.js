@@ -5108,7 +5108,10 @@ app.get("/nearbyDrivers", async (req, res) => {
         lat: top[i].lat,
         lng: top[i].lng,
         vehicleCategory: cats[0] || "",
-        color: d.vehicle.color || ""
+        color: d.vehicle.color || "",
+        services: Array.isArray(d.vehicle.services) ? d.vehicle.services : [],
+        categories: [].concat(cats, Array.isArray(d.vehicle.pricingCategory) ? d.vehicle.pricingCategory : []),
+        icon: (d.vehicle.vehicleIcon || (typeof resolveVehicleIconName === "function" ? resolveVehicleIconName(d.vehicle) : "")) || ""
       });
     });
     return res.json({ success: true, drivers });
@@ -5512,6 +5515,83 @@ async function countCompletedRides(uid) {
   return { count, lastFreeUsedAt };
 }
 
+// ---- Personal promos -------------------------------------------------------------------
+// Every customer gets a promo that fits how much they have used Aletwende lately, like other
+// e-hailing apps: people who have not ridden for a while get the biggest discount, regular riders a
+// smaller one. A promo covers a few rides/orders, caps the discount per ride (in Kwacha), expires, and
+// after it is used up or expired a new one is issued only after a cool-down. Nothing to activate.
+// Tunable in Firestore doc appConfig/pricing (all optional):
+//   promoValidDays (14), promoCooldownDays (7), ridePromoEnabled / foodPromoEnabled (true),
+//   ridePromoTiers / foodPromoTiers: [{ minRecent, percent, uses, maxK }]  (recent = completed in last 30 days)
+const DEFAULT_PROMO_TIERS = {
+  ride: [
+    { minRecent: 7, percent: 5, uses: 2, maxK: 15 },
+    { minRecent: 3, percent: 10, uses: 2, maxK: 20 },
+    { minRecent: 1, percent: 20, uses: 3, maxK: 25 },
+    { minRecent: 0, percent: 30, uses: 3, maxK: 30 },
+  ],
+  food: [
+    { minRecent: 7, percent: 5, uses: 2, maxK: 10 },
+    { minRecent: 3, percent: 10, uses: 2, maxK: 15 },
+    { minRecent: 1, percent: 20, uses: 2, maxK: 20 },
+    { minRecent: 0, percent: 30, uses: 2, maxK: 25 },
+  ],
+};
+const PROMO_FAILED_STATUSES = ["cancelled", "cancelled_pending_refund", "rejected", "declined", "missed", "no_driver_found"];
+async function recentActivity(uid, nowMs) {
+  const since = nowMs - 30 * 24 * 3600 * 1000;
+  let rides = 0, food = 0;
+  try {
+    const snap = await db.collection("orders").where("userId", "==", uid).where("status", "in", ["completed", "delivered", "rated"]).get();
+    snap.docs.forEach((d) => {
+      const o = d.data() || {};
+      const at = Number(o.completedAt) || Number(o.updatedAt) || Number(o.createdAt) || 0;
+      if (at && at < since) return;
+      if (o.storeId) food++;
+      else if (!o.serviceType || String(o.serviceType).toLowerCase() === "ride") rides++;
+    });
+  } catch (e) { console.log("recentActivity error", e && e.message); }
+  return { rides, food };
+}
+async function promoState(kind, offers, cfg, recentCount, patch, nowMs) {
+  const key = kind + "Promo";
+  const off = { active: false, percent: 0, left: 0, total: 0, maxK: 0, expiresAt: null, nextAt: null };
+  if (cfg[key + "Enabled"] === false) return off;
+  const validMs = (Number(cfg.promoValidDays) > 0 ? Number(cfg.promoValidDays) : 14) * 24 * 3600 * 1000;
+  const coolMs = (Number.isFinite(Number(cfg.promoCooldownDays)) && cfg.promoCooldownDays !== undefined ? Number(cfg.promoCooldownDays) : 7) * 24 * 3600 * 1000;
+  let p = offers[key];
+  if (p && Array.isArray(p.orders)) {
+    // orders that were cancelled / rejected / never happened do not use up the promo
+    let used = 0;
+    const docs = await Promise.all(p.orders.slice(0, 20).map((id) => db.collection("orders").doc(String(id)).get().catch(() => null)));
+    docs.forEach((d) => { if (d && d.exists && !PROMO_FAILED_STATUSES.includes(String((d.data() || {}).status || ""))) used++; });
+    p = { ...p, used };
+  }
+  if (p && p.expiresAt) {
+    const left = Math.max(0, (Number(p.uses) || 0) - (Number(p.used) || 0));
+    const live = nowMs < Number(p.expiresAt) && left > 0;
+    if (live) {
+      return { active: true, percent: p.percent, left, total: p.uses, maxK: p.maxK, expiresAt: Number(p.expiresAt), nextAt: null };
+    }
+    // finished: note when, and wait out the cool-down before a new one
+    let endedAt = Number(p.endedAt) || 0;
+    if (!endedAt) {
+      endedAt = left === 0 ? nowMs : Number(p.expiresAt);
+      patch["offers." + key + ".endedAt"] = endedAt;
+    }
+    if (nowMs < endedAt + coolMs) return { ...off, nextAt: endedAt + coolMs };
+  }
+  const tiers = (Array.isArray(cfg[key + "Tiers"]) && cfg[key + "Tiers"].length ? cfg[key + "Tiers"] : DEFAULT_PROMO_TIERS[kind])
+    .map((t) => ({ minRecent: Number(t.minRecent) || 0, percent: Number(t.percent) || 0, uses: Number(t.uses) || 1, maxK: Number(t.maxK) || 0 }))
+    .sort((a, b) => b.minRecent - a.minRecent);
+  const tier = tiers.find((t) => recentCount >= t.minRecent);
+  if (!tier || tier.percent <= 0) return off;
+  const fresh = { percent: tier.percent, uses: tier.uses, maxK: tier.maxK, issuedAt: nowMs, expiresAt: nowMs + validMs, orders: [] };
+  delete patch["offers." + key + ".endedAt"];
+  patch["offers." + key] = fresh;
+  return { active: true, percent: fresh.percent, left: fresh.uses, total: fresh.uses, maxK: fresh.maxK, expiresAt: fresh.expiresAt, nextAt: null };
+}
+
 app.post("/client/offers", async (req, res) => {
   try {
     const uid = await requireCallUser(req, res);
@@ -5522,16 +5602,11 @@ app.post("/client/offers", async (req, res) => {
     const offers = u.offers || {};
     const patch = {};
 
-    // ---- food promo (per person, must be activated) ----
-    const percent = Number(cfg.foodPromoPercent) > 0 ? Number(cfg.foodPromoPercent) : 30;
-    const maxOrders = Number.isFinite(Number(cfg.foodPromoOrders)) ? Number(cfg.foodPromoOrders) : 0;
-    const used = Number(offers.foodPromoUsed) || 0;
-    const foodPromo = {
-      percent,
-      activated: !!offers.foodPromoActivated,
-      exhausted: maxOrders > 0 && used >= maxOrders,
-      ordersLeft: maxOrders > 0 ? Math.max(0, maxOrders - used) : null,
-    };
+    // ---- personal promos (rides + food): the backend decides, per person, automatically ----
+    const nowMs = Date.now();
+    const recent = await recentActivity(uid, nowMs);
+    const ridePromo = await promoState("ride", offers, cfg, recent.rides, patch, nowMs);
+    const foodPromo = await promoState("food", offers, cfg, recent.food, patch, nowMs);
 
     // ---- free ride after N completed rides ----
     const every = Number(cfg.freeRideEvery) > 0 ? Number(cfg.freeRideEvery) : 25;
@@ -5559,6 +5634,7 @@ app.post("/client/offers", async (req, res) => {
 
     res.json({
       ok: true,
+      ridePromo,
       foodPromo,
       freeRide: { active: freeActive, progress: Math.min(progress, every), needed: every, maxKm, valueK },
       surge: currentSurge(cfg),
@@ -5569,29 +5645,35 @@ app.post("/client/offers", async (req, res) => {
   }
 });
 
+// Old clients called this to switch the food promo on. Promos are automatic now, so it is a no-op.
 app.post("/client/activate-food-promo", async (req, res) => {
+  const uid = await requireCallUser(req, res);
+  if (!uid) return;
+  res.json({ ok: true, automatic: true });
+});
+
+// The client tells us which order used a promo. The order only counts while it is still alive
+// (cancelled / rejected orders give the promo back).
+app.post("/client/promo-used", async (req, res) => {
   try {
     const uid = await requireCallUser(req, res);
     if (!uid) return;
-    const cfg = await loadPricingConfig();
-    const percent = Number(cfg.foodPromoPercent) > 0 ? Number(cfg.foodPromoPercent) : 30;
-    await db.collection("users").doc(uid).set({ offers: { foodPromoActivated: true, foodPromoActivatedAt: Date.now() } }, { merge: true });
-    try {
-      await createNotification({ app: "client", uid, kind: "system", title: `${percent}% off food delivery is on`,
-        body: `Your ${percent}% food delivery promo is active. It applies to your delivery fee at checkout.` });
-    } catch (e) {}
-    res.json({ ok: true, percent });
-  } catch (e) {
-    res.status(500).json({ error: "activation failed" });
-  }
+    const kind = req.body && req.body.kind === "food" ? "food" : "ride";
+    const orderId = String((req.body && req.body.orderId) || "");
+    if (!orderId) return res.status(400).json({ error: "orderId required" });
+    const o = await db.collection("orders").doc(orderId).get();
+    if (!o.exists || (o.data() || {}).userId !== uid) return res.status(403).json({ error: "not your order" });
+    const userRef = db.collection("users").doc(uid);
+    await userRef.set({ offers: {} }, { merge: true });
+    await userRef.update({ ["offers." + kind + "Promo.orders"]: FieldValue.arrayUnion(orderId) });
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: "failed" }); }
 });
-
-// Called by the client when an order that used the food promo is placed.
+// Backward compatible name used by the previous client build.
 app.post("/client/food-promo-used", async (req, res) => {
   try {
     const uid = await requireCallUser(req, res);
     if (!uid) return;
-    await db.collection("users").doc(uid).set({ offers: { foodPromoUsed: FieldValue.increment(1) } }, { merge: true });
     res.json({ ok: true });
   } catch (e) { res.status(500).json({ error: "failed" }); }
 });
