@@ -1,4 +1,4 @@
- const express = require("express");
+const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
 const axios = require("axios");
@@ -931,8 +931,9 @@ async function pushData(collection, id, data, { ttlMs }) {
   try {
     const tokens = await getPushTokens(collection, id);
     if (!tokens.length) return 0;
+    // targetUid lets the phone drop a push that is not for the account signed in on it
     const stringData = Object.fromEntries(
-      Object.entries(data || {}).map(([k, v]) => [k, String(v)])
+      Object.entries({ ...(data || {}), targetUid: id }).map(([k, v]) => [k, String(v)])
     );
     const response = await admin.messaging().sendEachForMulticast({
       tokens,
@@ -968,7 +969,7 @@ async function pushToStore(storeId, { title, body, data = {}, ttlMs = 120000 }) 
   try {
     const tokens = await getPushTokens("stores", storeId);
     if (!tokens.length) return 0;
-    const stringData = Object.fromEntries(Object.entries({ ...data, title, body }).map(([k, v]) => [k, String(v)]));
+    const stringData = Object.fromEntries(Object.entries({ ...data, title, body, targetUid: storeId }).map(([k, v]) => [k, String(v)]));
     let sent = 0;
     for (const token of tokens) {
       try {
@@ -5414,6 +5415,56 @@ app.post("/cancelTripWithReason", async (req, res) => {
     res.json({ ok: true });
   } catch (e) {
     console.log("cancelTripWithReason error", e && e.message);
+    res.status(500).json({ error: "Could not cancel" });
+  }
+});
+
+
+// ===== Driver cancels an accepted trip (accepted / arrived / started) =====
+const DRIVER_CANCEL_REASONS = {
+  VEHICLE_PROBLEM:   { label: "Vehicle problem", fault: 1 },
+  EMERGENCY:         { label: "Emergency", fault: 0 },
+  CLIENT_NO_SHOW:    { label: "Customer did not show up", fault: 0 },
+  CLIENT_ASKED:      { label: "Customer asked me to cancel", fault: 0 },
+  WRONG_ADDRESS:     { label: "Wrong pickup address", fault: 0 },
+  UNSAFE:            { label: "I do not feel safe", fault: 0, flag: "warn" },
+  TOO_FAR:           { label: "Pickup is too far", fault: 1 },
+  OTHER:             { label: "Other", fault: 1 },
+};
+app.post("/driver/cancel-trip", async (req, res) => {
+  try {
+    const uid = await requireCallUser(req, res);
+    if (!uid) return;
+    const { orderId, reasonCode, reasonText } = req.body || {};
+    const reason = DRIVER_CANCEL_REASONS[String(reasonCode)];
+    if (!orderId || !reason) return res.status(400).json({ error: "orderId and a valid reasonCode are required" });
+    const orderRef = db.collection("orders").doc(String(orderId));
+    const snap = await orderRef.get();
+    if (!snap.exists) return res.status(404).json({ error: "Order not found" });
+    const order = snap.data();
+    if (order.driverId !== uid) return res.status(403).json({ error: "Not your trip" });
+    if (!CANCELLABLE_STATUSES.includes(order.status)) return res.status(409).json({ error: "This trip can no longer be cancelled" });
+    const cleanText = String(reasonText || "").trim().slice(0, 300);
+    await orderRef.update({
+      status: "cancelled",
+      cancelledBy: "driver",
+      cancelReasonCode: String(reasonCode),
+      cancellationReason: "Driver cancelled: " + reason.label + (cleanText ? " - " + cleanText : ""),
+      cancelledAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    await db.collection("cancellations").doc(String(orderId)).set({
+      orderId: String(orderId), userId: order.userId || null, driverId: uid, cancelledBy: "driver",
+      statusAtCancel: order.status, reasonCode: String(reasonCode), reason: reason.label, text: cleanText,
+      createdAt: FieldValue.serverTimestamp(), createdAtMs: Date.now(),
+    });
+    try { await updateDriverRequestStatus(uid, String(orderId), "cancelled"); } catch (e) {}
+    for (let i = 0; i < reason.fault; i++) { try { await recordDriverOutcome(uid, "cancelled_driver"); } catch (e) {} }
+    if (reason.flag) createFlag({ app: "driver", uid, kind: "driver_cancel_" + String(reasonCode).toLowerCase(), severity: reason.flag, summary: `Driver cancelled: "${reason.label}"${cleanText ? " - " + cleanText : ""}` });
+    try { await endCallsForOrder(String(orderId), order); } catch (e) {}
+    res.json({ ok: true });
+  } catch (e) {
+    console.log("driver/cancel-trip error", e && e.message);
     res.status(500).json({ error: "Could not cancel" });
   }
 });
