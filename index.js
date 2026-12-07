@@ -1149,6 +1149,7 @@ async function sweepUnansweredStoreOrders() {
       }
       if (!won) continue;
 
+      try { await createNotification({ app: "store", uid: o.storeId, kind: "system", title: "Missed order", body: `Order #${orderLabel(doc.id, o)} was not accepted in time and was cancelled. The customer was told the store is unavailable.`, replyAllowed: false }); } catch (e) {}
       await pushToStore(o.storeId, {
         title: "Order expired",
         body: `Order #${orderLabel(doc.id, o)} was declined automatically because it was not accepted in time.`,
@@ -5419,6 +5420,32 @@ app.post("/cancelTripWithReason", async (req, res) => {
   }
 });
 
+
+// ===== Client taps "Try again" on the waiting page: restart the search exactly like a fresh confirm =====
+app.post("/client/retry-order", async (req, res) => {
+  try {
+    const uid = await requireCallUser(req, res);
+    if (!uid) return;
+    const orderId = String((req.body && req.body.orderId) || "");
+    if (!orderId) return res.status(400).json({ error: "orderId required" });
+    const ref = db.collection("orders").doc(orderId);
+    const snap = await ref.get();
+    if (!snap.exists || (snap.data() || {}).userId !== uid) return res.status(403).json({ error: "not your order" });
+    const o = snap.data() || {};
+    if (o.driverStatus !== "no_driver_found") return res.status(409).json({ error: "order is not waiting for a retry" });
+    const isStore = ["store_delivery", "delivery"].includes(val(o.workflowType));
+    await ref.update({
+      driverId: null,
+      driverSnapshot: admin.firestore.FieldValue.delete(),
+      excludedDriverIds: [],
+      dispatchAttempts: 0,
+      status: isStore ? "ready_for_pickup" : "pending",
+      driverStatus: "waiting",
+      retriedAt: Date.now(),
+    });
+    res.json({ ok: true });
+  } catch (e) { res.status(500).json({ error: "failed" }); }
+});
 
 // ===== Driver cancels an accepted trip (accepted / arrived / started) =====
 const DRIVER_CANCEL_REASONS = {
