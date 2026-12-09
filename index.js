@@ -5779,6 +5779,41 @@ async function sweepRejectedStoreOrders() {
 }
 setInterval(sweepRejectedStoreOrders, 60 * 1000);
 
+// ===== Tell the store when an order it was working on gets cancelled (works even when its app is closed) =====
+function startCancelledStoreOrderWatcher() {
+  try {
+    db.collection("orders").where("status", "==", "cancelled").onSnapshot((snap) => {
+      snap.docChanges().forEach(async (ch) => {
+        try {
+          if (ch.type === "removed") return;
+          const o = ch.doc.data() || {};
+          if (!o.storeId || o.storeCancelNotified) return;
+          // ignore the first snapshot's old history: only react to cancellations from the last 2 minutes
+          const changedMs = ch.doc.updateTime ? ch.doc.updateTime.toMillis() : 0;
+          if (!changedMs || Date.now() - changedMs > 120000) return;
+          const won = await db.runTransaction(async (t) => {
+            const fresh = await t.get(ch.doc.ref);
+            const d = fresh.data() || {};
+            if (d.status !== "cancelled" || d.storeCancelNotified) return false;
+            t.update(ch.doc.ref, { storeCancelNotified: true });
+            return true;
+          });
+          if (!won) return;
+          const by = o.cancelledBy === "driver" ? "the driver" : "the customer";
+          await pushToStore(o.storeId, {
+            title: "Order cancelled",
+            body: `Order #${orderLabel(ch.doc.id, o)} was cancelled by ${by}.`,
+            data: { type: "order_cancelled", orderId: String(ch.doc.id) },
+          });
+          await pushData("stores", o.storeId, { type: "order_ended", orderId: String(ch.doc.id) }, { ttlMs: 30000 });
+        } catch (e) { console.log("cancelled-order watcher item error", e && e.message); }
+      });
+    }, (e) => console.log("cancelled-order watcher error", e && e.message));
+  } catch (e) { console.log("cancelled-order watcher failed", e && e.message); }
+}
+startCancelledStoreOrderWatcher();
+
+
 app.listen(
   PORT,
   () => {
