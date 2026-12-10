@@ -1,4 +1,4 @@
-const express = require("express");
+ const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
 const axios = require("axios");
@@ -1055,8 +1055,8 @@ async function notifyStoreOrderCancelled(orderId, data) {
     const won = await db.runTransaction(async (t) => {
       const snap = await t.get(ref);
       const d = snap.data() || {};
-      if (d.storeCancelNotifiedAt || d.status !== "cancelled") return false;
-      t.update(ref, { storeCancelNotifiedAt: Date.now() });
+      if (d.storeCancelNotifiedAt || d.storeCancelNotified || d.status !== "cancelled") return false;
+      t.update(ref, { storeCancelNotifiedAt: Date.now(), storeCancelNotified: true });
       return true;
     });
     if (!won) return;
@@ -5794,8 +5794,8 @@ function startCancelledStoreOrderWatcher() {
           const won = await db.runTransaction(async (t) => {
             const fresh = await t.get(ch.doc.ref);
             const d = fresh.data() || {};
-            if (d.status !== "cancelled" || d.storeCancelNotified) return false;
-            t.update(ch.doc.ref, { storeCancelNotified: true });
+            if (d.status !== "cancelled" || d.storeCancelNotified || d.storeCancelNotifiedAt) return false;
+            t.update(ch.doc.ref, { storeCancelNotified: true, storeCancelNotifiedAt: Date.now() });
             return true;
           });
           if (!won) return;
