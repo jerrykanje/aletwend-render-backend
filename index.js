@@ -1046,7 +1046,7 @@ async function notifyStoreNewOrder(orderId, data) {
 /* ---------------- ORDER CANCELLED BY THE CUSTOMER (once per order) ---------------- */
 async function notifyStoreOrderCancelled(orderId, data) {
   try {
-    if (!data || !data.storeId || data.status !== "cancelled") return;
+    if (!data || !data.storeId || !["cancelled", "cancelled_pending_refund"].includes(data.status)) return;
     if (!data.storeNotifiedAt || data.storeCancelNotifiedAt) return; // store never saw it, or already told
     const cancelledMs = toMillis(data.cancelledAt);
     if (cancelledMs && Date.now() - cancelledMs > STORE_ALERT_MAX_AGE_MS) return;
@@ -1055,7 +1055,7 @@ async function notifyStoreOrderCancelled(orderId, data) {
     const won = await db.runTransaction(async (t) => {
       const snap = await t.get(ref);
       const d = snap.data() || {};
-      if (d.storeCancelNotifiedAt || d.storeCancelNotified || d.status !== "cancelled") return false;
+      if (d.storeCancelNotifiedAt || d.storeCancelNotified || !["cancelled", "cancelled_pending_refund"].includes(d.status)) return false;
       t.update(ref, { storeCancelNotifiedAt: Date.now(), storeCancelNotified: true });
       return true;
     });
@@ -3368,6 +3368,18 @@ app.post(
         }
       };
 
+      // Wording differs for store deliveries (orders) and rides (trips)
+      const isStoreDelivery = !!orderData.storeId || (typeof workflowType !== "undefined" && STORE_ORDER_WORKFLOWS.includes(workflowType));
+      // Data-only push: the phone rings it like a call even when the app is closed, on the home screen or in another app.
+      const ringRider = async (kind, title, bodyText) => {
+        try {
+          const riderId = orderData.riderId || orderData.userId || orderData.customerId || null;
+          if (!riderId) return;
+          const sent = await pushData("users", riderId, { type: "rider_alert", tone: kind, title, body: bodyText, orderId: String(orderId || "") }, { ttlMs: 120000 });
+          if (!sent) await notifyRider(title, bodyText);
+        } catch (e) { console.log("ringRider error", e?.message || e); }
+      };
+
       // NEW: helper to record earnings once per order (guarded by earningsRecorded)
       // FIX 7: also writes drivers/{driverId}/earnings/{dateKey} atomically.
       const recordEarningsOnce = async (earningsAmount) => {
@@ -3706,7 +3718,9 @@ app.post(
         startPickupEtaListener(orderId, driverId, pickupLat, pickupLng, orderRef);
 
         // NEW: notify rider that a driver accepted
-        notifyRider("Driver is on the way", "Your driver has accepted your trip and is heading to pickup.");
+        ringRider("accepted", "Driver is on the way", isStoreDelivery
+          ? "Your driver has accepted your order and is heading to the store to pick it up."
+          : "Your driver has accepted your trip and is heading to pickup.");
 
         if (orderData.storeId && STORE_ORDER_WORKFLOWS.includes(workflowType)) {
           pushToStore(orderData.storeId, {
@@ -3778,7 +3792,9 @@ app.post(
         stopPickupEtaListener(orderId);
 
         // NEW: notify rider
-        notifyRider("Your driver has arrived", "Your driver is waiting at the pickup location.");
+        ringRider("arrived", isStoreDelivery ? "Your driver is at the store" : "Your driver has arrived", isStoreDelivery
+          ? "Your driver has arrived at the store to collect your order."
+          : "Your driver is waiting at the pickup location.");
 
         return res.json({
 
@@ -4085,7 +4101,9 @@ app.post(
         await recordEarningsOnce(driverEarnings);
 
         // NEW: notify rider
-        notifyRider("Trip completed", "Thanks for riding with us. Please rate your experience.");
+        ringRider("delivered", isStoreDelivery ? "Order delivered" : "Trip completed", isStoreDelivery
+          ? "Thanks for ordering with us. Please rate your experience."
+          : "Thanks for riding with us. Please rate your experience.");
 
         return res.json({
 
@@ -5782,7 +5800,7 @@ setInterval(sweepRejectedStoreOrders, 60 * 1000);
 // ===== Tell the store when an order it was working on gets cancelled (works even when its app is closed) =====
 function startCancelledStoreOrderWatcher() {
   try {
-    db.collection("orders").where("status", "==", "cancelled").onSnapshot((snap) => {
+    db.collection("orders").where("status", "in", ["cancelled", "cancelled_pending_refund"]).onSnapshot((snap) => {
       snap.docChanges().forEach(async (ch) => {
         try {
           if (ch.type === "removed") return;
@@ -5794,7 +5812,7 @@ function startCancelledStoreOrderWatcher() {
           const won = await db.runTransaction(async (t) => {
             const fresh = await t.get(ch.doc.ref);
             const d = fresh.data() || {};
-            if (d.status !== "cancelled" || d.storeCancelNotified || d.storeCancelNotifiedAt) return false;
+            if (!["cancelled", "cancelled_pending_refund"].includes(d.status) || d.storeCancelNotified || d.storeCancelNotifiedAt) return false;
             t.update(ch.doc.ref, { storeCancelNotified: true, storeCancelNotifiedAt: Date.now() });
             return true;
           });
