@@ -5844,19 +5844,23 @@ startCancelledStoreOrderWatcher();
 ======================================================= */
 let yzAuth = null;
 let yzDb = null;
+let yzWhy = "YAPAZED_SERVICE_ACCOUNT_JSON is missing on this server";
 try {
   const rawYz = process.env.YAPAZED_SERVICE_ACCOUNT_JSON;
   if (rawYz) {
     const yzApp = admin.initializeApp({ credential: admin.credential.cert(JSON.parse(rawYz)) }, "yapazed");
     yzAuth = yzApp.auth();
     yzDb = yzApp.firestore();
+    yzWhy = "ok";
     console.log("YapaZed bridge ready");
   } else {
     console.log("YapaZed bridge disabled (YAPAZED_SERVICE_ACCOUNT_JSON missing)");
   }
 } catch (e) {
+  yzWhy = "YAPAZED_SERVICE_ACCOUNT_JSON could not be read: " + String(e?.message || e).slice(0, 120);
   console.log("YapaZed bridge init failed:", e?.message || e);
 }
+const YZ_MAX_KM = Number(process.env.YZ_MAX_KM || 60);
 const YZ_PLATFORM_FEE = Number(process.env.YZ_PLATFORM_FEE || 3);
 const YZ_VEHICLES = ["delivery_bicycle", "delivery_motorbike", "delivery_car"];
 const YZ_DELIVERABLE = ["clothes", "shoes", "electronics", "garden", "jewellery"];
@@ -5865,7 +5869,7 @@ const YZ_CANCELLABLE = ["pending", "ready_for_pickup", "accepted", "at_store"];
 
 async function yzUser(req, res) {
   try {
-    if (!yzAuth) { res.status(503).json({ success: false, error: "YapaZed bridge is not configured." }); return null; }
+    if (!yzAuth) { res.status(503).json({ success: false, error: "YapaZed bridge is not configured: " + yzWhy }); return null; }
     const m = String(req.headers.authorization || "").match(/^Bearer (.+)$/i);
     if (!m) { res.status(401).json({ success: false, error: "Missing sign-in token." }); return null; }
     const decoded = await yzAuth.verifyIdToken(m[1]);
@@ -5913,6 +5917,7 @@ async function yzQuoteCore(pickup, dropoff, kg) {
     db.collection("pricing").doc(vehicle).get().catch(() => null),
     yzNearestDriver(pickup, kg)
   ]);
+  if (Number(route.distanceKm) > YZ_MAX_KM) throw new Error(`This delivery is ${Math.round(route.distanceKm)} km, which is too far. Deliveries are limited to ${YZ_MAX_KM} km. Change the delivery address to somewhere closer.`);
   const baseFare = pricingDoc && pricingDoc.exists ? (Number(pricingDoc.data().baseFare) || 40) : 40;
   const durationMinutes = Math.max(1, Math.round(Number(route.durationMinutes) || route.distanceKm * YZ_MIN_PER_KM));
   return {
@@ -5956,6 +5961,29 @@ async function yzLoadItems(items) {
 const yzKg = (items) => items.reduce((s, i) => s + (i.weightKg || 0) * i.quantity, 0);
 
 // Tapping "Order delivery" in YapaZed calls this at once; the summary page just draws what comes back.
+// Open https://<your-render-url>/yz/health in a browser to see if the bridge is switched on.
+app.get("/yz/health", (req, res) => res.json({ bridgeReady: !!yzDb, reason: yzWhy, payTest: process.env.YZ_PAY_TEST === "1", maxKm: YZ_MAX_KM, platformFee: YZ_PLATFORM_FEE, cancelFee: YZ_CANCEL_FEE }));
+
+// Turns the phone's GPS point into a real street address for the delivery destination.
+const yzRevCache = new Map();
+app.post("/yz/reverse", async (req, res) => {
+  const user = await yzUser(req, res); if (!user) return;
+  const p = yzPoint(req.body);
+  if (!p) return res.status(400).json({ success: false, error: "Bad location." });
+  const key = p.lat.toFixed(4) + "," + p.lng.toFixed(4);
+  if (yzRevCache.has(key)) return res.json({ success: true, address: yzRevCache.get(key) });
+  try {
+    const r = await fetch(`https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=18&lat=${p.lat}&lon=${p.lng}`, { headers: { "User-Agent": "Aletwende-YapaZed/1.0 (support@aletwende.com)", "Accept-Language": "en" } });
+    const j = await r.json();
+    const a = j.address || {};
+    const parts = [a.house_number && a.road ? a.house_number + " " + a.road : a.road, a.neighbourhood || a.suburb, a.city || a.town || a.village || a.county, a.state, a.country].filter(Boolean);
+    const address = parts.length ? parts.join(", ") : (j.display_name || "My current location");
+    if (yzRevCache.size > 500) yzRevCache.clear();
+    yzRevCache.set(key, address);
+    return res.json({ success: true, address });
+  } catch (e) { return res.json({ success: true, address: "My current location" }); }
+});
+
 app.post("/yz/quote", async (req, res) => {
   const user = await yzUser(req, res); if (!user) return;
   try {
