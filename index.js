@@ -1,4 +1,4 @@
- const express = require("express");
+const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
 const axios = require("axios");
@@ -2678,9 +2678,10 @@ function evaluateDriver(uid, driverDoc, online, locations, ctx) {
     const services = d.vehicle.services || [];
 
     if (dispatchService) {
-      const serviceOk =
-        pricing.includes(dispatchService) ||
-        categories.includes(dispatchService);
+      const serviceOk = dispatchService === "delivery_any"
+        ? [...pricing, ...categories].some((c) => String(c).startsWith("delivery_"))
+        : (pricing.includes(dispatchService) ||
+        categories.includes(dispatchService));
       if (!serviceOk) {
         reasons.push("service_mismatch");
       }
@@ -5831,6 +5832,380 @@ function startCancelledStoreOrderWatcher() {
 }
 startCancelledStoreOrderWatcher();
 
+
+/* =======================================================
+   YAPAZED BRIDGE
+   YapaZed has its own Firebase project. This backend checks YapaZed sign-in tokens with a second
+   firebase-admin app, creates the delivery order in the Aletwende database (so the normal driver
+   dispatch picks it up) and mirrors status + driver position back into YapaZed's own Firestore
+   (deliveries/{orderId}) where the YapaZed app listens.
+   Env: YAPAZED_SERVICE_ACCOUNT_JSON (service account of the YapaZed Firebase project)
+        YZ_PLATFORM_FEE (default 3)   YZ_PREPAID_ENABLED=1 only after a payment provider is connected
+======================================================= */
+let yzAuth = null;
+let yzDb = null;
+try {
+  const rawYz = process.env.YAPAZED_SERVICE_ACCOUNT_JSON;
+  if (rawYz) {
+    const yzApp = admin.initializeApp({ credential: admin.credential.cert(JSON.parse(rawYz)) }, "yapazed");
+    yzAuth = yzApp.auth();
+    yzDb = yzApp.firestore();
+    console.log("YapaZed bridge ready");
+  } else {
+    console.log("YapaZed bridge disabled (YAPAZED_SERVICE_ACCOUNT_JSON missing)");
+  }
+} catch (e) {
+  console.log("YapaZed bridge init failed:", e?.message || e);
+}
+const YZ_PLATFORM_FEE = Number(process.env.YZ_PLATFORM_FEE || 3);
+const YZ_VEHICLES = ["delivery_bicycle", "delivery_motorbike", "delivery_car"];
+const YZ_DELIVERABLE = ["clothes", "shoes", "electronics", "garden", "jewellery"];
+const YZ_CANCEL_FEE = Number(process.env.YZ_CANCEL_FEE || 3);
+const YZ_CANCELLABLE = ["pending", "ready_for_pickup", "accepted", "at_store"];
+
+async function yzUser(req, res) {
+  try {
+    if (!yzAuth) { res.status(503).json({ success: false, error: "YapaZed bridge is not configured." }); return null; }
+    const m = String(req.headers.authorization || "").match(/^Bearer (.+)$/i);
+    if (!m) { res.status(401).json({ success: false, error: "Missing sign-in token." }); return null; }
+    const decoded = await yzAuth.verifyIdToken(m[1]);
+    if (decoded.firebase && decoded.firebase.sign_in_provider === "anonymous") {
+      res.status(403).json({ success: false, error: "Please log in to use delivery." }); return null;
+    }
+    return decoded;
+  } catch (e) {
+    res.status(401).json({ success: false, error: "Invalid or expired sign-in." });
+    return null;
+  }
+}
+
+function yzPoint(p) {
+  const lat = Number(p && p.lat), lng = Number(p && (p.lng ?? p.lon));
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  return { lat, lng, address: String((p && p.address) || "").slice(0, 200) };
+}
+
+// ---------- price + ETA (one quote, same numbers shown in YapaZed summary, waiting and tracking pages) ----------
+function yzPricedVehicle(kg) { return kg > 25 ? "delivery_car" : "delivery_motorbike"; }
+const YZ_MIN_PER_KM = 2.5; // average courier speed (~24 km/h) used for the driver-to-item ETA
+
+async function yzNearestDriver(pickup, kg) {
+  try {
+    const [onlineSnap, locSnap, driversSnap] = await Promise.all([
+      rtdb.ref("drivers_online").once("value"), rtdb.ref("driver_locations").once("value"), db.collection("drivers").get()
+    ]);
+    const online = onlineSnap.val() || {}, locations = locSnap.val() || {};
+    let best = null;
+    driversSnap.forEach((doc) => {
+      const d = doc.data() || {}; const uid = d.uid || doc.id; if (!uid) return;
+      const r = evaluateDriver(uid, d, online, locations, { dispatchService: "delivery_any", pickupLat: pickup.lat, pickupLng: pickup.lng, totalKg: kg, excludedDriverIds: [] });
+      if (r.ok && (!best || r.distanceKm < best.km)) best = { km: r.distanceKm, vehicle: d.vehicle || {} };
+    });
+    if (!best) return { driversAvailable: false, etaPickupMin: 8, vehicleIcon: "" };
+    return { driversAvailable: true, etaPickupMin: Math.max(2, Math.round(best.km * YZ_MIN_PER_KM)), vehicleIcon: resolveVehicleIconName(best.vehicle) };
+  } catch (e) { return { driversAvailable: false, etaPickupMin: 8, vehicleIcon: "" }; }
+}
+
+async function yzQuoteCore(pickup, dropoff, kg) {
+  const vehicle = yzPricedVehicle(kg);
+  const [route, pricingDoc, near] = await Promise.all([
+    getRouteDataWithFallback(pickup.lat, pickup.lng, dropoff.lat, dropoff.lng),
+    db.collection("pricing").doc(vehicle).get().catch(() => null),
+    yzNearestDriver(pickup, kg)
+  ]);
+  const baseFare = pricingDoc && pricingDoc.exists ? (Number(pricingDoc.data().baseFare) || 40) : 40;
+  const durationMinutes = Math.max(1, Math.round(Number(route.durationMinutes) || route.distanceKm * YZ_MIN_PER_KM));
+  return {
+    vehicle, deliveryFee: calculateFare(baseFare, route.distanceKm), distanceKm: route.distanceKm, durationMinutes,
+    encodedPolyline: route.encodedPolyline || null,
+    etaPickupMin: near.etaPickupMin, driversAvailable: near.driversAvailable, vehicleIcon: near.vehicleIcon,
+    arriveByMs: Date.now() + (near.etaPickupMin + durationMinutes) * 60000
+  };
+}
+
+function yzItems(raw) {
+  const list = Array.isArray(raw) ? raw.slice(0, 20) : [];
+  return list.map((i) => ({
+    listingId: String(i.listingId || "").slice(0, 80),
+    name: String(i.title || i.name || "Item").slice(0, 120),
+    price: Math.max(0, Number(i.price) || 0),
+    quantity: Math.max(1, Math.min(50, Number(i.quantity) || 1)),
+    image: String(i.image || "").slice(0, 400)
+  })).filter((i) => i.listingId);
+}
+
+async function yzLoadItems(items) {
+  const out = [];
+  let seller = null;
+  for (const it of items) {
+    const snap = await yzDb.collection("listings").doc(it.listingId).get();
+    if (!snap.exists) throw new Error("An item is no longer available.");
+    const l = snap.data() || {};
+    if (l.status !== "approved") throw new Error("An item is not available for sale.");
+    if (seller && seller !== l.owner) throw new Error("You can only order from one seller at a time.");
+    seller = l.owner;
+    if (!YZ_DELIVERABLE.includes(String(l.cat))) throw new Error("This kind of listing cannot be delivered.");
+    out.push({ ...it, cat: String(l.cat), weightKg: Math.max(0, Number(l.weightKg) || 0), name: String(l.title || it.name), price: Number(l.price) || 0, image: (l.images && l.images[0]) || it.image,
+      lat: Number(l.lat), lng: Number(l.lng), address: String(l.address || [l.street, l.area, l.town].filter(Boolean).join(", ")) });
+  }
+  if (!out.length || !seller) throw new Error("No items selected.");
+  return { items: out, sellerId: seller };
+}
+
+
+const yzKg = (items) => items.reduce((s, i) => s + (i.weightKg || 0) * i.quantity, 0);
+
+// Tapping "Order delivery" in YapaZed calls this at once; the summary page just draws what comes back.
+app.post("/yz/quote", async (req, res) => {
+  const user = await yzUser(req, res); if (!user) return;
+  try {
+    const b = req.body || {};
+    const dropoff = yzPoint(b.dropoff);
+    if (!dropoff) return res.status(400).json({ success: false, error: "Add the delivery address." });
+    const { items, sellerId } = await yzLoadItems(yzItems(b.items));
+    const pickup = yzPoint({ lat: items[0].lat, lng: items[0].lng, address: items[0].address });
+    if (!pickup) return res.status(400).json({ success: false, error: "This listing has no pickup location." });
+    const kg = yzKg(items);
+    const q = await yzQuoteCore(pickup, dropoff, kg);
+    const itemsTotal = items.reduce((s, i) => s + i.price * i.quantity, 0);
+    const mode = b.mode === "seller" ? "seller" : "buyer";
+    return res.json({ success: true, mode, sellerId, ...q, pickup, dropoff, totalKg: kg, itemsTotal, platformFee: YZ_PLATFORM_FEE,
+      total: itemsTotal + q.deliveryFee, sellerReceives: Math.max(0, itemsTotal - YZ_PLATFORM_FEE),
+      cancelFee: YZ_CANCEL_FEE, items: items.map((i) => ({ name: i.name, price: i.price, quantity: i.quantity, image: i.image })) });
+  } catch (e) {
+    return res.status(400).json({ success: false, error: e.message || "Could not price this delivery." });
+  }
+});
+
+// Mobile money / card. No provider is connected yet: it only succeeds in test mode (YZ_PAY_TEST=1).
+app.post("/yz/pay", async (req, res) => {
+  const user = await yzUser(req, res); if (!user) return;
+  try {
+    const b = req.body || {};
+    const provider = String(b.provider || "").slice(0, 20);
+    if (!["mtn", "airtel", "zamtel", "card"].includes(provider)) return res.status(400).json({ success: false, error: "Choose a payment method." });
+    const { items } = await yzLoadItems(yzItems(b.items));
+    const dropoff = yzPoint(b.dropoff); if (!dropoff) return res.status(400).json({ success: false, error: "Add the delivery address." });
+    const pickup = yzPoint({ lat: items[0].lat, lng: items[0].lng });
+    const q = await yzQuoteCore(pickup, dropoff, yzKg(items));
+    const amount = items.reduce((s, i) => s + i.price * i.quantity, 0) + q.deliveryFee;
+    if (process.env.YZ_PAY_TEST !== "1") {
+      return res.status(503).json({ success: false, error: "Payments are not switched on yet. Please try again later." });
+    }
+    const ref = await db.collection("yzPayments").add({ uid: user.uid, provider, phone: String(b.phone || "").slice(0, 20), amount,
+      status: "held", orderId: null, test: true, createdAt: now() });
+    return res.json({ success: true, paymentId: ref.id, amount });
+  } catch (e) {
+    return res.status(400).json({ success: false, error: e.message || "Payment failed." });
+  }
+});
+
+app.post("/yz/orders", async (req, res) => {
+  const user = await yzUser(req, res); if (!user) return;
+  try {
+    const b = req.body || {};
+    const mode = b.mode === "seller" ? "seller" : "buyer";
+    const { items, sellerId } = await yzLoadItems(yzItems(b.items));
+    const buyerId = mode === "seller" ? String(b.buyerId || "") : user.uid;
+    if (mode === "seller" && user.uid !== sellerId) return res.status(403).json({ success: false, error: "Only the seller can request this delivery." });
+    if (mode === "seller" && !buyerId) return res.status(400).json({ success: false, error: "Choose the buyer." });
+    if (buyerId === sellerId) return res.status(400).json({ success: false, error: "Buyer and seller must be different people." });
+
+    const pickup = yzPoint({ lat: items[0].lat, lng: items[0].lng, address: items[0].address });
+    const dropoff = yzPoint(b.dropoff);
+    if (!pickup || !dropoff) return res.status(400).json({ success: false, error: "Pickup and delivery locations are needed." });
+
+    const open = await db.collection("orders").where("yzSellerId", "==", sellerId)
+      .where("status", "in", ["pending", "ready_for_pickup", "accepted", "at_store", "picked_up"]).limit(1).get();
+    if (!open.empty) return res.status(409).json({ success: false, error: "This seller already has a delivery in progress." });
+
+    const kg = yzKg(items);
+    const q = await yzQuoteCore(pickup, dropoff, kg);
+    const itemsTotal = items.reduce((s, i) => s + i.price * i.quantity, 0);
+    const total = itemsTotal + q.deliveryFee;
+
+    let payRef = null;
+    if (mode === "buyer") {
+      payRef = db.collection("yzPayments").doc(String(b.paymentId || "_"));
+      const p = await payRef.get();
+      const pd = p.data() || {};
+      if (!p.exists || pd.uid !== user.uid || pd.status !== "held" || pd.orderId) return res.status(402).json({ success: false, error: "Please pay first." });
+      if (Number(pd.amount) + 0.001 < total) return res.status(402).json({ success: false, error: "The price changed. Please pay again." });
+    }
+
+    const [sellerSnap, buyerSnap, sellerPriv, buyerPriv] = await Promise.all([
+      yzDb.collection("users").doc(sellerId).get(), yzDb.collection("users").doc(buyerId).get(),
+      yzDb.collection("private").doc(sellerId).get(), yzDb.collection("private").doc(buyerId).get()
+    ]);
+    const seller = sellerSnap.data() || {}, buyer = buyerSnap.data() || {};
+    const sellerPhone = String((sellerPriv.data() || {}).phone || seller.phone || "");
+    const buyerPhone = String(b.buyerPhone || (buyerPriv.data() || {}).phone || buyer.phone || "");
+
+    const order = {
+      source: "yapazed", yzMode: mode, yzSellerId: sellerId, yzBuyerId: buyerId,
+      serviceType: "delivery", workflowType: "store_delivery",
+      dispatchService: "delivery_any",            // any delivery vehicle near the item (bicycle, motorbike or car)
+      pricingCategory: q.vehicle, selectedVehicle: q.vehicle, totalKg: kg,
+      userId: `yz_${buyerId}`, userName: String(buyer.name || b.buyerName || "Buyer"), userPhone: buyerPhone,
+      storeName: `${seller.name || "Seller"} (YapaZed)`, storePhone: sellerPhone,
+      pickupAddress: pickup.address, pickupLat: pickup.lat, pickupLng: pickup.lng, storeLat: pickup.lat, storeLng: pickup.lng,
+      destinationAddress: dropoff.address, dropLat: dropoff.lat, dropLng: dropoff.lng,
+      items: items.map((i) => ({ name: i.name, price: i.price, quantity: i.quantity, image: i.image })),
+      subtotal: itemsTotal, fee: q.deliveryFee, total,
+      currency: "ZMW", distanceKm: q.distanceKm, estimatedTime: q.durationMinutes, encodedPolyline: q.encodedPolyline,
+      paymentMethod: mode === "seller" ? "cash_on_delivery" : "prepaid_held", paymentId: payRef ? payRef.id : null,
+      collectFromBuyer: mode === "seller" ? total : 0,
+      driverPaysSeller: mode === "seller" ? Math.max(0, itemsTotal - YZ_PLATFORM_FEE) : 0,
+      platformFee: YZ_PLATFORM_FEE,
+      notes: String(b.notes || "").slice(0, 300),
+      driverId: null, driverStatus: "waiting", dispatchAttempts: 0, excludedDriverIds: [],
+      status: "ready_for_pickup",
+      createdAt: now()
+    };
+    const ref = await db.collection("orders").add(order);
+    if (payRef) await payRef.update({ orderId: ref.id });
+    await yzDb.collection("deliveries").doc(ref.id).set({
+      orderId: ref.id, members: [sellerId, buyerId], sellerId, buyerId, mode, status: "searching",
+      items: order.items, itemsTotal, deliveryFee: q.deliveryFee, total, platformFee: YZ_PLATFORM_FEE,
+      collectFromBuyer: order.collectFromBuyer, pickup, dropoff, encodedPolyline: q.encodedPolyline,
+      durationMinutes: q.durationMinutes, distanceKm: q.distanceKm, etaPickupMin: q.etaPickupMin,
+      arriveByMs: q.arriveByMs, vehicleIcon: q.vehicleIcon, driver: null, paid: mode === "buyer",
+      cancelFee: YZ_CANCEL_FEE, searchStartedMs: Date.now(),
+      createdAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp()
+    });
+    return res.json({ success: true, orderId: ref.id, deliveryFee: q.deliveryFee, total });
+  } catch (e) {
+    console.log("yz/orders error", e?.message || e);
+    return res.status(400).json({ success: false, error: e.message || "Could not create the delivery." });
+  }
+});
+
+// Cancel rules: searching = full refund. Buyer cancels after a driver accepted = K3 fee (K2 platform, K1 driver).
+// Seller cancels (any time before pickup) = buyer gets everything back and nobody is punished.
+app.post("/yz/cancel", async (req, res) => {
+  const user = await yzUser(req, res); if (!user) return;
+  try {
+    const orderId = String((req.body && req.body.orderId) || "");
+    const reasonIn = String((req.body && req.body.reason) || "").slice(0, 200);
+    if (!orderId) return res.status(400).json({ success: false, error: "Missing orderId." });
+    const ref = db.collection("orders").doc(orderId);
+    const result = await db.runTransaction(async (t) => {
+      const snap = await t.get(ref);
+      if (!snap.exists) return { code: 404, error: "Delivery not found." };
+      const d = snap.data() || {};
+      if (d.source !== "yapazed" || (d.yzSellerId !== user.uid && d.yzBuyerId !== user.uid)) return { code: 403, error: "Not your delivery." };
+      if (!YZ_CANCELLABLE.includes(d.status)) return { code: 409, error: "The item is already picked up, so this delivery can no longer be cancelled." };
+      const byBuyer = d.yzBuyerId === user.uid;
+      const driverAccepted = ["accepted", "at_store"].includes(d.status);
+      const prepaid = d.paymentMethod === "prepaid_held";
+      const fee = byBuyer && driverAccepted && prepaid ? YZ_CANCEL_FEE : 0;
+      const upd = { status: "cancelled", cancelledBy: "client", yzCancelledBy: byBuyer ? "buyer" : "seller",
+        cancellationReason: reasonIn || (byBuyer ? "Cancelled by the buyer" : "Cancelled by the seller"), cancelledAt: now() };
+      if (prepaid) upd.yzRefund = { amount: Math.max(0, d.total - fee), fee, platformShare: fee ? Math.round(fee * 2 / 3) : 0, driverShare: fee ? fee - Math.round(fee * 2 / 3) : 0, status: "due" };
+      t.update(ref, upd);
+      return { code: 200, fee, refund: upd.yzRefund || null, paymentId: d.paymentId || null };
+    });
+    if (result.code !== 200) return res.status(result.code).json({ success: false, error: result.error });
+    if (result.paymentId) db.collection("yzPayments").doc(result.paymentId).update({ status: "refund_due", refund: result.refund }).catch(() => {});
+    return res.json({ success: true, fee: result.fee });
+  } catch (e) {
+    return res.status(500).json({ success: false, error: "Could not cancel." });
+  }
+});
+
+// "Try again" after no driver was found: same as a fresh confirm.
+app.post("/yz/retry", async (req, res) => {
+  const user = await yzUser(req, res); if (!user) return;
+  try {
+    const orderId = String((req.body && req.body.orderId) || "");
+    const ref = db.collection("orders").doc(orderId);
+    const snap = await ref.get();
+    const o = snap.data() || {};
+    if (!snap.exists || o.source !== "yapazed" || o.yzBuyerId !== user.uid) return res.status(403).json({ success: false, error: "Not your delivery." });
+    if (o.driverStatus !== "no_driver_found") return res.status(409).json({ success: false, error: "This delivery is not waiting for a retry." });
+    await ref.update({ driverId: null, driverSnapshot: admin.firestore.FieldValue.delete(), excludedDriverIds: [], dispatchAttempts: 0,
+      status: "ready_for_pickup", driverStatus: "waiting", retriedAt: Date.now() });
+    await yzDb.collection("deliveries").doc(orderId).set({ status: "searching", searchStartedMs: Date.now() }, { merge: true });
+    return res.json({ success: true });
+  } catch (e) { return res.status(500).json({ success: false, error: "Could not retry." }); }
+});
+
+// ---- mirror order status + driver position into YapaZed's Firestore ----
+const YZ_STATUS = { pending: "searching", ready_for_pickup: "searching", accepted: "heading_to_seller", at_store: "at_seller",
+  picked_up: "on_the_way", delivered: "delivered", completed: "completed", cancelled: "cancelled", cancelled_pending_refund: "cancelled" };
+const yzTrackers = new Map(); // orderId -> { ref, handler, last }
+const yzPickupRouted = new Set();
+function yzStopTracker(orderId) {
+  const t = yzTrackers.get(orderId);
+  if (t) { t.ref.off("value", t.handler); yzTrackers.delete(orderId); }
+}
+function yzStartTracker(orderId, driverId) {
+  const cur = yzTrackers.get(orderId);
+  if (cur && cur.driverId === driverId) return;
+  yzStopTracker(orderId);
+  const ref = rtdb.ref(`driver_locations/${driverId}`);
+  const tracker = { ref, driverId, last: 0 };
+  tracker.handler = (snap) => {
+    const loc = snap.val();
+    if (!loc || !Array.isArray(loc.l) || Date.now() - tracker.last < 2500) return;
+    tracker.last = Date.now();
+    yzDb.collection("deliveries").doc(orderId).set({ driverLocation: { lat: Number(loc.l[0]), lng: Number(loc.l[1]), heading: Number(loc.heading ?? loc.h ?? 0) || 0 } }, { merge: true }).catch(() => {});
+  };
+  ref.on("value", tracker.handler);
+  yzTrackers.set(orderId, tracker);
+}
+if (yzDb) {
+  db.collection("orders").where("source", "==", "yapazed").onSnapshot((snap) => {
+    snap.docChanges().forEach(async (ch) => {
+      if (ch.type === "removed") return;
+      const d = ch.doc.data() || {};
+      const orderId = ch.doc.id;
+      try {
+        // Driver cancelled after accepting: the buyer keeps all their money, the driver takes the score hit
+        // (recorded by /driver/cancel-trip) and the order goes back to searching for another driver.
+        if (d.status === "cancelled" && d.cancelledBy === "driver" && d.yzReopenedFor !== d.cancelledAt) {
+          await ch.doc.ref.update({ status: "ready_for_pickup", driverStatus: "waiting", driverId: null,
+            driverSnapshot: admin.firestore.FieldValue.delete(), cancelledBy: admin.firestore.FieldValue.delete(),
+            excludedDriverIds: admin.firestore.FieldValue.arrayUnion(...(d.driverId ? [String(d.driverId)] : [])),
+            dispatchAttempts: 0, yzReopenedFor: d.cancelledAt || 1 });
+          yzStopTracker(orderId); yzPickupRouted.delete(orderId);
+          await yzDb.collection("deliveries").doc(orderId).set({ status: "searching", driver: null, driverLocation: null, pickupPolyline: null,
+            searchStartedMs: Date.now(), updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+          return;
+        }
+        let st = YZ_STATUS[d.status] || String(d.status || "");
+        if (st === "searching" && d.driverStatus === "no_driver_found") st = "no_driver";
+        const update = { status: st, updatedAt: admin.firestore.FieldValue.serverTimestamp() };
+        if (d.cancellationReason) update.cancellationReason = d.cancellationReason;
+        if (d.yzCancelledBy) update.cancelledBy = d.yzCancelledBy;
+        if (d.yzRefund) update.refund = d.yzRefund;
+        if (d.driverId && d.driverSnapshot) {
+          const s = d.driverSnapshot;
+          update.driver = { id: String(d.driverId), name: s.firstName || "Your driver", photo: s.profilePicture || "", rating: Number(s.rating) || 0,
+            plate: s.plateNumber || "", brand: s.brand || "", model: s.model || "", color: s.color || "", carImage: s.carImage || "",
+            vehicleIcon: s.vehicleIcon || "", vehicleType: s.vehicleType || "" };
+          update.vehicleIcon = s.vehicleIcon || "";
+        }
+        if (d.status === "delivered" || d.status === "completed") update.deliveredAt = admin.firestore.FieldValue.serverTimestamp();
+        await yzDb.collection("deliveries").doc(orderId).set(update, { merge: true });
+        if (d.driverId && ["accepted", "at_store", "picked_up"].includes(d.status)) yzStartTracker(orderId, String(d.driverId));
+        // road from the driver to the item, once, so the buyer sees the vehicle coming
+        if (d.driverId && d.status === "accepted" && !yzPickupRouted.has(orderId)) {
+          yzPickupRouted.add(orderId);
+          try {
+            const loc = (await rtdb.ref(`driver_locations/${d.driverId}`).once("value")).val();
+            if (loc && Array.isArray(loc.l)) {
+              const r = await getRouteDataWithFallback(Number(loc.l[0]), Number(loc.l[1]), Number(d.pickupLat), Number(d.pickupLng));
+              await yzDb.collection("deliveries").doc(orderId).set({ pickupPolyline: r.encodedPolyline || null, pickupEtaMin: Math.max(1, Math.round(r.durationMinutes || r.distanceKm * YZ_MIN_PER_KM)),
+                pickupRouteMs: Date.now() }, { merge: true });
+            }
+          } catch (e) {}
+        }
+        if (["delivered", "completed", "cancelled", "cancelled_pending_refund"].includes(d.status)) { yzStopTracker(orderId); yzPickupRouted.delete(orderId); }
+      } catch (e) { console.log("yz mirror error", e?.message || e); }
+    });
+  }, (e) => console.log("yz watcher error", e?.message || e));
+}
 
 app.listen(
   PORT,
