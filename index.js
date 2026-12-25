@@ -5961,8 +5961,27 @@ async function yzLoadItems(items) {
 const yzKg = (items) => items.reduce((s, i) => s + (i.weightKg || 0) * i.quantity, 0);
 
 // Tapping "Order delivery" in YapaZed calls this at once; the summary page just draws what comes back.
+// Voice token for YapaZed app-to-app calls. Only the two people on an accepted call can get one.
+app.post("/api/agora/token", async (req, res) => {
+  const user = await yzUser(req, res);
+  if (!user) return;
+  try {
+    const channel = String((req.body && req.body.channel) || "");
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(channel)) return res.status(400).json({ success: false, error: "Missing call id." });
+    const snap = await yzDb.collection("calls").doc(channel).get();
+    const call = snap.data();
+    if (!call || (call.from !== user.uid && call.to !== user.uid)) return res.status(403).json({ success: false, error: "This is not your call." });
+    if (call.status !== "accepted") return res.status(409).json({ success: false, error: "This call has ended." });
+    const c = buildCallCredentials(channel, user.uid);
+    res.json({ success: true, appId: c.appId, token: c.token, agoraUid: c.uid });
+  } catch (e) {
+    console.log("yz agora token error", e?.message || e);
+    res.status(500).json({ success: false, error: e?.message || "Could not start the call." });
+  }
+});
+
 // Open https://<your-render-url>/yz/health in a browser to see if the bridge is switched on.
-app.get("/yz/health", (req, res) => res.json({ bridgeReady: !!yzDb, reason: yzWhy, payTest: process.env.YZ_PAY_TEST === "1", maxKm: YZ_MAX_KM, platformFee: YZ_PLATFORM_FEE, cancelFee: YZ_CANCEL_FEE }));
+app.get("/yz/health", (req, res) => res.json({ bridgeReady: !!yzDb, reason: yzWhy, agoraReady: !!(process.env.AGORA_APP_ID && process.env.AGORA_APP_CERTIFICATE), payTest: process.env.YZ_PAY_TEST === "1", maxKm: YZ_MAX_KM, platformFee: YZ_PLATFORM_FEE, cancelFee: YZ_CANCEL_FEE }));
 
 // Turns the phone's GPS point into a real street address for the delivery destination.
 const yzRevCache = new Map();
