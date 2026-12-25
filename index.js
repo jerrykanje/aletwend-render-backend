@@ -1,4 +1,4 @@
-const express = require("express");
+ const express = require("express");
 const cors = require("cors");
 const admin = require("firebase-admin");
 const axios = require("axios");
@@ -6234,6 +6234,81 @@ if (yzDb) {
     });
   }, (e) => console.log("yz watcher error", e?.message || e));
 }
+
+/* ===== YAPAZED NOTIFICATIONS (start) ===== */
+;(function (admin) {
+  let app; try { app = admin.app("yapazed"); } catch (e) { return console.log("yz-notify off: bridge not configured"); }
+  const db = app.firestore(), start = new Date(), err = (e) => console.log("yz-notify", e.message);
+  const get = async (c, id) => (id ? (await db.collection(c).doc(id).get()).data() : null) || {};
+  const name = async (id) => id === "admin" ? "YapaZed" : (await get("users", id)).name || "Someone";
+
+  async function push(uid, type, tag, title, body) {
+    const tokens = (await get("private", uid)).fcm || [];
+    if (!tokens.length) return 0;
+    const r = await app.messaging().sendEachForMulticast({ tokens,
+      data: { type, tag: String(tag), title: String(title), body: String(body) },
+      android: { priority: "high", ttl: type.startsWith("call") ? 45000 : 86400000 } });
+    const dead = tokens.filter((t, i) => /not-registered|invalid-registration/.test(r.responses[i].error?.code || ""));
+    if (dead.length) await db.collection("private").doc(uid).update({ fcm: admin.firestore.FieldValue.arrayRemove(...dead) });
+    return r.successCount;
+  }
+
+  // messages
+  const sent = new Map();
+  db.collection("chats").where("lastAt", ">", start).onSnapshot((s) => s.docChanges().forEach(async (ch) => {
+    try {
+      if (ch.type === "removed") return;
+      const c = ch.doc.data(), id = ch.doc.id, at = c.lastAt?.toMillis();
+      if (!at || sent.get(id) === at) return;
+      sent.set(id, at);
+      const fromKey = c.lastBy, to = c.members.find((m) => m !== fromKey);
+      if (!to || to === "admin") return;
+      const who = await name(fromKey), l = c.listing ? await get("listings", c.listing) : {};
+      const about = l.title ? `about ${l.owner === to ? "your " : ""}${l.title}` : "";
+      await push(to, "message", id, who, about ? `${who} messaged you ${about}` : `You have a message from ${who} in your inbox`);
+      setTimeout(async () => { // one reminder if still unread after 2 hours
+        const n = await get("chats", id);
+        if (n.lastAt?.toMillis() === at && n.unread?.[to] > 0) push(to, "message", id, who, `You have a message from ${who} ${about || "in your inbox"}`).catch(err);
+      }, 2 * 3600 * 1000);
+    } catch (e) { err(e); }
+  }), err);
+
+  // calls and missed calls
+  db.collection("calls").where("at", ">", start).onSnapshot((s) => s.docChanges().forEach(async (ch) => {
+    try {
+      const c = ch.doc.data(), id = ch.doc.id;
+      if (ch.type === "added" && c.status === "ringing") {
+        const n = await push(c.to, "call", id, "Incoming YapaZed call", `${await name(c.from)} is calling you`);
+        if (n) await db.runTransaction(async (t) => { const d = await t.get(ch.doc.ref); if (d.data()?.status === "ringing") t.update(ch.doc.ref, { status: "alerting" }); });
+      } else if (ch.type === "removed" || c.status === "accepted") await push(c.to, "call_end", id, "", "");
+      else if (c.status === "missed") {
+        await push(c.to, "call_end", id, "", "");
+        await push(c.to, "missed", "missed" + id, "Missed call", `You missed a call from ${await name(c.from)}`);
+      }
+    } catch (e) { err(e); }
+  }), err);
+
+  // new listings and posts from people you follow (once per item)
+  for (const coll of ["listings", "posts"]) {
+    let first = true;
+    db.collection(coll).where("status", "==", "approved").onSnapshot((s) => {
+      const skip = first; first = false;
+      s.docChanges().forEach(async (ch) => {
+        if (skip || ch.type !== "added") return;
+        try {
+          await db.collection("yzNotified").doc(ch.doc.id).create({ at: new Date() }); // fails if already sent
+          const x = ch.doc.data(), who = await name(x.owner);
+          const f = await db.collection("follows").where("to", "==", x.owner).get();
+          for (const d of f.docs) await push(d.data().from, coll, ch.doc.id,
+            coll === "listings" ? "New listing" : "New post",
+            coll === "listings" ? `${who} just listed ${x.title}` : `${who} shared a new post`);
+        } catch (e) { if (e.code !== 6) err(e); }
+      });
+    }, err);
+  }
+  console.log("yz-notify ready");
+})(admin);
+/* ===== YAPAZED NOTIFICATIONS (end) ===== */
 
 app.listen(
   PORT,
