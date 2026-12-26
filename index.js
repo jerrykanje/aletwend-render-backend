@@ -6319,6 +6319,13 @@ if (yzDb) {
       const about = l.title ? `about ${l.owner === to ? "your " : ""}${l.title}` : "";
       if (to === "admin") {
         const report = String(c.last || "").startsWith("\u26a0 REPORT");
+        if (report) { // automatic thank-you to the reporter, once per report
+          const reply = db.batch(), FV = admin.firestore.FieldValue;
+          reply.create(ch.doc.ref.collection("messages").doc("auto_" + at), { by: "admin", at: FV.serverTimestamp(),
+            text: "Thank you for your report. YapaZed will look into it and may contact the seller. If we need more details, we will message you here. Please do not send the seller any money while we check." });
+          reply.update(ch.doc.ref, { ["unread." + fromKey]: FV.increment(1) });
+          await reply.commit().catch((e) => { if (e.code !== 6) err(e); });
+        }
         return await pushAdmins("message", id, report ? "Seller report" : who, report ? `${who} reported a seller` : `${who} sent YapaZed a message`);
       }
       await push(to, "message", id, who, about ? `${who} messaged you ${about}` : `You have a message from ${who} in your inbox`);
