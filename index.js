@@ -5980,6 +5980,17 @@ app.post("/api/agora/token", async (req, res) => {
   }
 });
 
+// The receiving phone calls this after it has started ringing, so the caller sees "Ringing"
+app.post("/yz/ringing", async (req, res) => {
+  const id = String((req.body && req.body.id) || ""), key = req.body && req.body.key;
+  if (!yzDb || !key || !global.yzRingKeys || global.yzRingKeys.get(id) !== key) return res.status(403).json({ success: false });
+  try {
+    const ref = yzDb.collection("calls").doc(id);
+    await yzDb.runTransaction(async (t) => { const d = await t.get(ref); if (d.data()?.status === "ringing") t.update(ref, { status: "alerting" }); });
+    res.json({ success: true });
+  } catch (e) { res.status(500).json({ success: false }); }
+});
+
 // Open https://<your-render-url>/yz/health in a browser to see if the bridge is switched on.
 app.get("/yz/health", (req, res) => res.json({ bridgeReady: !!yzDb, reason: yzWhy, agoraReady: !!(process.env.AGORA_APP_ID && process.env.AGORA_APP_CERTIFICATE), payTest: process.env.YZ_PAY_TEST === "1", maxKm: YZ_MAX_KM, platformFee: YZ_PLATFORM_FEE, cancelFee: YZ_CANCEL_FEE }));
 
@@ -6261,15 +6272,37 @@ if (yzDb) {
   const get = async (c, id) => (id ? (await db.collection(c).doc(id).get()).data() : null) || {};
   const name = async (id) => id === "admin" ? "YapaZed" : (await get("users", id)).name || "Someone";
 
-  async function push(uid, type, tag, title, body) {
+  async function push(uid, type, tag, title, body, extra = {}) {
     const tokens = (await get("private", uid)).fcm || [];
     if (!tokens.length) return 0;
     const r = await app.messaging().sendEachForMulticast({ tokens,
-      data: { type, tag: String(tag), title: String(title), body: String(body) },
+      data: { type, tag: String(tag), title: String(title), body: String(body), ...extra },
       android: { priority: "high", ttl: type.startsWith("call") ? 45000 : 86400000 } });
     const dead = tokens.filter((t, i) => /not-registered|invalid-registration/.test(r.responses[i].error?.code || ""));
     if (dead.length) await db.collection("private").doc(uid).update({ fcm: admin.firestore.FieldValue.arrayRemove(...dead) });
     return r.successCount;
+  }
+
+  async function pushAdmins(type, tag, title, body) {
+    const admins = await db.collection("admin").get();
+    for (const a of admins.docs) await push(a.id, type, tag, title, body);
+  }
+  const ringKeys = (global.yzRingKeys = global.yzRingKeys || new Map());
+
+  // listings and posts waiting for approval
+  for (const coll of ["listings", "posts"]) {
+    let first = true;
+    db.collection(coll).where("status", "==", "pending").onSnapshot((s) => {
+      const skip = first; first = false;
+      s.docChanges().forEach(async (ch) => {
+        if (skip || ch.type !== "added") return;
+        try {
+          const x = ch.doc.data();
+          await pushAdmins("pending", "pending" + ch.doc.id, "Waiting for approval",
+            `${await name(x.owner)} sent a ${coll === "listings" ? "listing: " + x.title : "post"}`);
+        } catch (e) { err(e); }
+      });
+    }, err);
   }
 
   // messages
@@ -6281,9 +6314,13 @@ if (yzDb) {
       if (!at || sent.get(id) === at) return;
       sent.set(id, at);
       const fromKey = c.lastBy, to = c.members.find((m) => m !== fromKey);
-      if (!to || to === "admin") return;
+      if (!to) return;
       const who = await name(fromKey), l = c.listing ? await get("listings", c.listing) : {};
       const about = l.title ? `about ${l.owner === to ? "your " : ""}${l.title}` : "";
+      if (to === "admin") {
+        const report = String(c.last || "").startsWith("\u26a0 REPORT");
+        return await pushAdmins("message", id, report ? "Seller report" : who, report ? `${who} reported a seller` : `${who} sent YapaZed a message`);
+      }
       await push(to, "message", id, who, about ? `${who} messaged you ${about}` : `You have a message from ${who} in your inbox`);
       setTimeout(async () => { // one reminder if still unread after 2 hours
         const n = await get("chats", id);
@@ -6297,8 +6334,10 @@ if (yzDb) {
     try {
       const c = ch.doc.data(), id = ch.doc.id;
       if (ch.type === "added" && c.status === "ringing") {
-        const n = await push(c.to, "call", id, "Incoming YapaZed call", `${await name(c.from)} is calling you`);
-        if (n) await db.runTransaction(async (t) => { const d = await t.get(ch.doc.ref); if (d.data()?.status === "ringing") t.update(ch.doc.ref, { status: "alerting" }); });
+        const key = require("crypto").randomUUID();
+        ringKeys.set(id, key);
+        setTimeout(() => ringKeys.delete(id), 60000);
+        await push(c.to, "call", id, "Incoming YapaZed call", `${await name(c.from)} is calling you`, { ringKey: key });
       } else if (ch.type === "removed" || c.status === "accepted") await push(c.to, "call_end", id, "", "");
       else if (c.status === "missed") {
         await push(c.to, "call_end", id, "", "");
